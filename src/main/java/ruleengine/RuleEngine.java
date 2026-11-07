@@ -17,17 +17,21 @@ import java.util.Objects;
 
 public class RuleEngine {
 
+    public interface RuleEvaluator {
+        boolean evaluate(Map<String, Object> m);
+    }
+
     public enum Operation {
         LT, LTE, GT, GTE, EQ, EQ_IGNORE_CASE, IS_NULL, IS_NOT_NULL, IS_VALID_EPOCH_IN_MILLIS
     }
 
-    protected static class BaseRule implements Rule {
+    protected static class ConditionRule implements RuleEvaluator {
         private final String key;
         private final Operation operation;
         private final Object value;
         private final Class<?> dataType;
 
-        protected BaseRule(String key, Operation operation, Object value, Class<?> dataType) {
+        protected ConditionRule(String key, Operation operation, Object value, Class<?> dataType) {
             if (key == null || key.isEmpty() || operation == null)
                 throw new IllegalArgumentException();
             this.key = key;
@@ -82,52 +86,48 @@ public class RuleEngine {
         }
     }
 
-    public interface Rule {
-        boolean evaluate(Map<String, Object> m);
-    }
-
-    public abstract static class AbstractRule implements Rule {
-        protected final List<Rule> rules = new ArrayList<>();
-        public void add(Rule rule) {
-            rules.add(rule);
+    public abstract static class CompositeRule implements RuleEvaluator {
+        protected final List<RuleEvaluator> ruleEvaluators = new ArrayList<>();
+        public void add(RuleEvaluator ruleEvaluator) {
+            ruleEvaluators.add(ruleEvaluator);
         }
     }
 
-   public static class AndRule extends AbstractRule {
+   public static class AndRule extends CompositeRule {
        public boolean evaluate(Map<String, Object> m) {
-           return rules.stream().allMatch(r -> r.evaluate(m));
+           return ruleEvaluators.stream().allMatch(r -> r.evaluate(m));
        }
     }
 
-    public static class OrRule extends AbstractRule {
+    public static class OrRule extends CompositeRule {
         public boolean evaluate(Map<String, Object> m) {
-            return rules.stream().anyMatch(r -> r.evaluate(m));
+            return ruleEvaluators.stream().anyMatch(r -> r.evaluate(m));
         }
     }
 
-   public static class NotRule extends AbstractRule {
+   public static class NotRule extends CompositeRule {
         public boolean evaluate(Map<String, Object> m) {
-            return rules.stream().noneMatch(r -> r.evaluate(m));
+            return ruleEvaluators.stream().noneMatch(r -> r.evaluate(m));
         }
     }
 
     public enum RuleType {
-        BASE, AND, OR, NOT
+        CONDITION, AND, OR, NOT
     }
 
-    public static class ConfigurableRule {
+    public static class RuleSpec {
         private RuleType ruleType;
-        private List<ConfigurableRule> rules;
+        private List<RuleSpec> rules;
         private String key;
         private Operation operation;
         private Object value;
         private Class<?> dataType;
 
-        public Rule generateRule() {
-            if (RuleType.BASE.equals(ruleType))
-                return new BaseRule(key, operation, value, dataType);
-            AbstractRule rule = switch (ruleType) {
-                case BASE -> null;
+        public RuleEvaluator generateRule() {
+            if (RuleType.CONDITION.equals(ruleType))
+                return new ConditionRule(key, operation, value, dataType);
+            CompositeRule rule = switch (ruleType) {
+                case CONDITION -> null;
                 case AND -> new AndRule();
                 case OR -> new OrRule();
                 case NOT -> new NotRule();
@@ -136,7 +136,7 @@ public class RuleEngine {
                 return rule;
             rules.stream()
                     .filter(Objects::nonNull)
-                    .map(ConfigurableRule::generateRule)
+                    .map(RuleSpec::generateRule)
                     .filter(Objects::nonNull)
                     .forEach(rule::add);
             return rule;
@@ -152,9 +152,9 @@ public class RuleEngine {
 
         String config = config();
         Gson gson = new Gson();
-        ConfigurableRule configurableRule = gson.fromJson(config, ConfigurableRule.class);
-        Rule rule = configurableRule.generateRule();
-        System.out.println(rule.evaluate(log));
+        RuleSpec ruleSpec = gson.fromJson(config, RuleSpec.class);
+        RuleEvaluator ruleEvaluator = ruleSpec.generateRule();
+        System.out.println(ruleEvaluator.evaluate(log));
     }
 
 

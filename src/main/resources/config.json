@@ -5,13 +5,13 @@
       "ruleType":"AND",
       "rules": [
         {
-          "ruleType":"BASE",
+          "ruleType":"CONDITION",
           "key":"user_id",
           "operation":"GT",
           "value":"0"
         },
         {
-          "ruleType":"BASE",
+          "ruleType":"CONDITION",
           "key":"user_id",
           "operation":"LTE",
           "value":"2147483647"
@@ -22,19 +22,19 @@
       "ruleType":"OR",
       "rules": [
         {
-          "ruleType":"BASE",
+          "ruleType":"CONDITION",
           "key":"type_id",
           "operation":"EQ_IGNORE_CASE",
           "value":"log"
         },
         {
-          "ruleType":"BASE",
+          "ruleType":"CONDITION",
           "key":"type_id",
           "operation":"EQ_IGNORE_CASE",
           "value":"order"
         },
         {
-          "ruleType":"BASE",
+          "ruleType":"CONDITION",
           "key":"type_id",
           "operation":"EQ_IGNORE_CASE",
           "value":"metric"
@@ -45,7 +45,7 @@
       "ruleType":"AND",
       "rules": [
         {
-          "ruleType":"BASE",
+          "ruleType":"CONDITION",
           "key":"timestamp",
           "operation":"IS_VALID_EPOCH_IN_MILLIS"
         }
