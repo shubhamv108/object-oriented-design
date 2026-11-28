@@ -3,7 +3,11 @@ package cache;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -130,6 +134,10 @@ public class LevelCache {
         }
     }
 
+    public interface CacheInvalidationListener<Key> {
+        void invalidate(Key key);
+    }
+
     public interface ICache<Key, Value> {
         Value get(Key key);
         void set(Key key, Value value);
@@ -154,15 +162,18 @@ public class LevelCache {
         }
     }
 
-    public class Cache<Key, Value> implements ICache<Key, Value> {
+    public class Cache<Key, Value> implements ICache<Key, Value>, CacheInvalidationListener<Key>, AutoCloseable {
         private final int capacity;
         private final Storage<Key, Value> storage;
         private final EvictionPolicy<Key> evictionPolicy;
+
+        private final AtomicBoolean closed = new AtomicBoolean(false);
 
         public Cache(int capacity, Storage<Key, Value> storage, EvictionPolicy<Key> evictionPolicy) {
             this.capacity = capacity;
             this.storage = storage;
             this.evictionPolicy = evictionPolicy;
+            CacheInvalidationSubscriber.getInstance().subscribe(this);
         }
 
         @Override
@@ -202,6 +213,18 @@ public class LevelCache {
         @Override
         public boolean remove(Key key) {
             return false;
+        }
+
+        @Override
+        public void invalidate(Key key) {
+            storage.remove(key);
+            evictionPolicy.remove(key);
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true))
+                CacheInvalidationSubscriber.getInstance().unsubscribe(this);
         }
     }
 
@@ -297,7 +320,7 @@ public class LevelCache {
         }
     }
 
-    public class MultilevelCache<Key, Value> implements ICache<Key, Value> {
+    public class MultilevelCache<Key, Value> implements ICache<Key, Value>, AutoCloseable {
         private final int levels;
         private final ArrayList<Cache<Key, Value>> caches;
         private final ReadWriteLock lock = new ReentrantReadWriteLock();
@@ -337,5 +360,42 @@ public class LevelCache {
                     return true;
             return false;
         }
+
+        @Override
+        public void close() throws Exception {
+            for (Cache<Key, Value> cache : caches)
+                cache.close();
+        }
+    }
+
+    public static class CacheInvalidationSubscriber {
+        private final List<CacheInvalidationListener<?>> subscribers = new CopyOnWriteArrayList<>();
+
+        public static CacheInvalidationSubscriber getInstance() {
+            return SingletonHolder.INSTANCE;
+        }
+
+        public static final class SingletonHolder {
+            private static final CacheInvalidationSubscriber INSTANCE = new CacheInvalidationSubscriber();
+        }
+
+        public void subscribe(CacheInvalidationListener<?> listener) {
+            subscribers.add(listener);
+        }
+
+        public void unsubscribe(CacheInvalidationListener<?> listener) {
+            subscribers.remove(listener);
+        }
+
+        public void invalidate(Object key) {
+            for (CacheInvalidationListener<?> subscriber : subscribers)
+                notifySubscriber(subscriber, key);
+        }
+
+        @SuppressWarnings("unchecked")
+        private <K> void notifySubscriber(CacheInvalidationListener<?> subscriber, Object key) {
+            ((CacheInvalidationListener<K>) subscriber).invalidate((K) key);
+        }
+
     }
 }
