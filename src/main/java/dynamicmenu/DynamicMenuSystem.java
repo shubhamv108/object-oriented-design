@@ -9,7 +9,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -63,134 +62,106 @@ public class DynamicMenuSystem {
     }
 
     public interface IngredientLockingStrategy {
-        List<String> readLock(String owner, List<String> ingredients);
-        List<String> writeLock(String owner, List<String> ingredients);
-        void readUnLock(String owner, List<String> ingredients);
-        void writeUnLock(String owner, List<String> ingredients);
+        List<String> readLock(List<String> ingredients);
+        List<String> writeLock(List<String> ingredients);
+        void readUnLock(List<String> ingredients);
+        void writeUnLock(List<String> ingredients);
     }
-
-    public class IngredientLock {
-        private String writeLockOwner;
-        private final Set<String> readLockOwners = ConcurrentHashMap.newKeySet();
-        private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
-
-        public void readLock(String owner) {
-            lock.readLock().lock();
-            this.readLockOwners.add(owner);
-        }
-
-        public void writeLock(String owner) {
-            lock.writeLock().lock();
-            this.writeLockOwner = owner;
-        }
-
-        public void readUnLock(String owner) {
-            if (this.readLockOwners.contains(owner)) {
-                this.readLockOwners.remove(owner);
-                lock.readLock().unlock();
-            }
-        }
-
-        public void writeUnLock(String owner) {
-            if (owner.equalsIgnoreCase(this.writeLockOwner)) {
-                this.writeLockOwner = null;
-                lock.writeLock().unlock();
-            }
-        }
-    }
+    
 
     public class IngredientSingleLockStrategy implements IngredientLockingStrategy {
-        private String writeLockOwner;
-        private final Set<String> readLockOwners = ConcurrentHashMap.newKeySet();
         private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
         @Override
-        public List<String> readLock(String owner, List<String> ingredients) {
+        public List<String> readLock(List<String> ingredients) {
             lock.readLock().lock();
-            this.readLockOwners.add(owner);
             return ingredients;
         }
 
         @Override
-        public List<String> writeLock(String owner, List<String> ingredients) {
+        public List<String> writeLock(List<String> ingredients) {
             lock.writeLock().lock();
-            this.writeLockOwner = owner;
             return ingredients;
         }
 
         @Override
-        public void readUnLock(String owner, List<String> ingredients) {
-            this.readLockOwners.remove(owner);
+        public void readUnLock(List<String> ingredients) {
             lock.readLock().unlock();
         }
 
         @Override
-        public void writeUnLock(String owner, List<String> ingredients) {
-            this.writeLockOwner = null;
+        public void writeUnLock(List<String> ingredients) {
             lock.writeLock().unlock();
         }
     }
 
     public class IngredientMultiLockStrategy implements IngredientLockingStrategy {
 
-        public final Map<String, IngredientLock> locks = new ConcurrentHashMap<>();
+        public final Map<String, ReentrantReadWriteLock> locks = new ConcurrentHashMap<>();
 
         @Override
-        public List<String> readLock(String owner, List<String> ingredients) {
-            Collections.sort(ingredients);
+        public List<String> readLock(List<String> ingredients) {
+            ingredients = getSortedIngredients(ingredients);
             return ingredients.stream().peek(ingredient ->
-                locks.computeIfAbsent(ingredient, e -> new IngredientLock()).readLock(owner))
+                locks.computeIfAbsent(ingredient, e -> new ReentrantReadWriteLock()).readLock().lock())
             .toList();
         }
 
         @Override
-        public List<String> writeLock(String owner, List<String> ingredients) {
-            Collections.sort(ingredients);
+        public List<String> writeLock(List<String> ingredients) {
+            ingredients = getSortedIngredients(ingredients);
             return ingredients.stream()
-                    .peek(ingredient -> locks.computeIfAbsent(ingredient, e -> new IngredientLock()).writeLock(owner))
+                    .peek(ingredient -> locks.computeIfAbsent(ingredient, e -> new ReentrantReadWriteLock()).writeLock().lock())
             .toList();
         }
 
         @Override
-        public void readUnLock(String owner, List<String> ingredients) {
-            ingredients.sort(Collections.reverseOrder());
-            ingredients.forEach(ingredient ->
-                locks.computeIfAbsent(ingredient, e -> new IngredientLock()).readUnLock(owner));
+        public void readUnLock(List<String> ingredients) {
+            ingredients = getSortedIngredients(ingredients);
+            ingredients.reversed().forEach(ingredient ->
+                locks.computeIfAbsent(ingredient, e -> new ReentrantReadWriteLock()).readLock().unlock());
         }
 
         @Override
-        public void writeUnLock(String owner, List<String> ingredients) {
-            ingredients.sort(Collections.reverseOrder());
-            ingredients.forEach(ingredient ->
-                locks.computeIfAbsent(ingredient, e -> new IngredientLock()).writeUnLock(owner));
+        public void writeUnLock(List<String> ingredients) {
+            ingredients = getSortedIngredients(ingredients);
+            ingredients.reversed().forEach(ingredient ->
+                locks.computeIfAbsent(ingredient, e -> new ReentrantReadWriteLock()).writeLock().unlock());
+        }
+
+        private List<String> getSortedIngredients(List<String> ingredients) {
+            return ingredients.stream()
+                    .distinct()
+                    .sorted()
+                    .toList();
         }
     }
 
     public class IngredientInventory {
         private final Map<String, DynamicMenuSystem.Ingredient> ingredients = new ConcurrentHashMap<>();
-        private final DynamicMenuSystem.IngredientLockingStrategy lockingStrategy;
+        private final IngredientLockingStrategy lockingStrategy;
 
         public IngredientInventory(IngredientLockingStrategy lockingStrategy) {
             this.lockingStrategy = lockingStrategy;
         }
 
-        public void add(String operatorId, String name, long quantity) {
-            operatorId = Optional.ofNullable(operatorId).orElse(UUID.randomUUID().toString());
+        public void add(String transactionId, String name, long quantity) {
+            transactionId = Optional.ofNullable(transactionId).orElse(UUID.randomUUID().toString());
             List<String> ingredients = Collections.singletonList(name);
-            lockingStrategy.readLock(operatorId, ingredients);
+            List<String> acquiredLocks = lockingStrategy.writeLock(ingredients);
             try {
                 Ingredient ingredient = this.ingredients.computeIfAbsent(name, Ingredient::new);
                 ingredient.updateQuantityWithDelta(quantity);
             } finally {
-                lockingStrategy.readUnLock(operatorId, ingredients);
+                lockingStrategy.writeUnLock(acquiredLocks);
             }
         }
 
-        public boolean isAvailableOrThrowException(String operatorId, Map<String, Long> ingredientsWithQuantity, long quantity) throws IngredientNotAvailableException {
-            operatorId = Optional.ofNullable(operatorId).orElse(UUID.randomUUID().toString());
+        public boolean isAvailableOrThrowException(String transactionId, Map<String, Long> ingredientsWithQuantity, long quantity) throws IngredientNotAvailableException {
+            transactionId = Optional.ofNullable(transactionId).orElse(UUID.randomUUID().toString());
             List<String> ingredients = ingredientsWithQuantity.keySet().stream().toList();
 
-            lockingStrategy.readLock(operatorId, ingredients);
+            List<String> acquiredLocks = lockingStrategy.readLock(ingredients);
             try {
                 for (Map.Entry<String, Long> entry : ingredientsWithQuantity.entrySet()) {
                     long requiredQuantity = entry.getValue() * quantity;
@@ -198,30 +169,30 @@ public class DynamicMenuSystem {
                             .map(Ingredient::getAvailable)
                             .orElse(0l);
                     if (availableQuantity < requiredQuantity)
-                        throw new IngredientNotAvailableException(requiredQuantity, availableQuantity, entry.getKey());
+                        throw new IngredientNotAvailableException(availableQuantity, requiredQuantity, entry.getKey());
                 }
             } finally {
-                lockingStrategy.readUnLock(operatorId, ingredients);
+                lockingStrategy.readUnLock(acquiredLocks);
             }
 
             return true;
         }
 
-        public void validateAndReduceAvailableIngredients(String operatorId, Map<String, Long> ingredientsWithQuantity, long quantity) throws IngredientNotAvailableException {
-            operatorId = Optional.ofNullable(operatorId).orElse(UUID.randomUUID().toString());
+        public void validateAndReduceAvailableIngredients(String transactionId, Map<String, Long> ingredientsWithQuantity, long quantity) throws IngredientNotAvailableException {
+            transactionId = Optional.ofNullable(transactionId).orElse(UUID.randomUUID().toString());
             List<String> ingredients = ingredientsWithQuantity.keySet().stream().toList();
 
-            isAvailableOrThrowException(operatorId, ingredientsWithQuantity, quantity);
-            lockingStrategy.writeLock(operatorId, ingredients);
+            isAvailableOrThrowException(transactionId, ingredientsWithQuantity, quantity);
+            List<String> acquiredLocks = lockingStrategy.writeLock(ingredients);
             try {
-                isAvailableOrThrowException(operatorId, ingredientsWithQuantity, quantity);
+                isAvailableOrThrowException(transactionId, ingredientsWithQuantity, quantity);
                 for (Map.Entry<String, Long> entry : ingredientsWithQuantity.entrySet()) {
                     long requiredQuantity = entry.getValue() * quantity;
                     Ingredient ingredient = this.ingredients.get(entry.getKey());
                     ingredient.updateQuantityWithDelta(-requiredQuantity);
                 }
             } finally {
-                lockingStrategy.writeUnLock(operatorId, ingredients);
+                lockingStrategy.writeUnLock(acquiredLocks);
             }
         }
     }
@@ -334,12 +305,12 @@ public class DynamicMenuSystem {
         }
 
         public List<String> getDynamicMenu() {
-            String operatorId = UUID.randomUUID().toString();
+            String transactionId = UUID.randomUUID().toString();
             return this.menu.getDishes()
                     .stream()
                     .filter(dish -> {
                         try {
-                            return this.ingredientInventory.isAvailableOrThrowException(operatorId, dish.getIngredients(), 1);
+                            return this.ingredientInventory.isAvailableOrThrowException(transactionId, dish.getIngredients(), 1);
                         } catch (IngredientNotAvailableException e) {
                             return false;
                         }
@@ -348,9 +319,9 @@ public class DynamicMenuSystem {
                     .toList();
         }
 
-        private void executeOrder(String operatorId, String dishName, long quantity) throws IngredientNotAvailableException {
+        private void executeOrder(String transactionId, String dishName, long quantity) throws IngredientNotAvailableException {
             Dish dish = menu.getDish(dishName);
-            this.ingredientInventory.validateAndReduceAvailableIngredients(operatorId, dish.getIngredients(), quantity);
+            this.ingredientInventory.validateAndReduceAvailableIngredients(transactionId, dish.getIngredients(), quantity);
         }
 
         public OrderResponse createOrder(OrderRequest orderRequest) {
@@ -375,8 +346,8 @@ public class DynamicMenuSystem {
 
     public class RestaurantFactory {
 
-        public Restaurant generate(IngredientLockingStrategy ingredientLockingStrategy) {
-            return new Restaurant(new Menu(), new IngredientInventory(ingredientLockingStrategy));
+        public Restaurant generate(IngredientLockingStrategy IngredientLockingStrategy) {
+            return new Restaurant(new Menu(), new IngredientInventory(IngredientLockingStrategy));
         }
     }
 
