@@ -2,6 +2,7 @@ package dynamicmenu;
 
 import dynamicmenu.DynamicMenuSystem.OrderResponse.OrderResponseBuilder;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -26,6 +27,12 @@ public class DynamicMenuSystem {
         }
 
         public Ingredient(String name, long quantity) {
+            if (name == null || name.isBlank())
+                throw new IllegalArgumentException("dish Name must not be null or empty");
+
+            if (quantity < 0)
+                throw new IllegalArgumentException("Ingredient quantity must not be negative");
+
             this.name = name;
             this.quantity = new AtomicLong(quantity);
         }
@@ -48,6 +55,19 @@ public class DynamicMenuSystem {
         private final TreeMap<String, Long> ingredients;
 
         public Dish(String name, Map<String, Long> ingredients) {
+            if (ingredients == null || ingredients.isEmpty())
+                throw new IllegalArgumentException("Dish must contain ingredients");
+            if (name == null || name.isBlank())
+                throw new IllegalArgumentException("dish Name must not be null or empty");
+
+            ingredients.forEach((ingredient, quantity) -> {
+                if (ingredient == null || ingredient.isBlank()
+                        || quantity == null || quantity <= 0) {
+                    throw new IllegalArgumentException(
+                            "Invalid ingredient or quantity");
+                }
+            });
+
             this.name = name;
             this.ingredients = new TreeMap<>(ingredients);
         }
@@ -67,7 +87,6 @@ public class DynamicMenuSystem {
         void readUnLock(List<String> ingredients);
         void writeUnLock(List<String> ingredients);
     }
-    
 
     public class IngredientSingleLockStrategy implements IngredientLockingStrategy {
         private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
@@ -101,32 +120,74 @@ public class DynamicMenuSystem {
 
         @Override
         public List<String> readLock(List<String> ingredients) {
-            ingredients = getSortedIngredients(ingredients);
-            return ingredients.stream().peek(ingredient ->
-                locks.computeIfAbsent(ingredient, e -> new ReentrantReadWriteLock()).readLock().lock())
-            .toList();
+            return acquireLocks(ingredients, false);
         }
 
         @Override
         public List<String> writeLock(List<String> ingredients) {
-            ingredients = getSortedIngredients(ingredients);
-            return ingredients.stream()
-                    .peek(ingredient -> locks.computeIfAbsent(ingredient, e -> new ReentrantReadWriteLock()).writeLock().lock())
-            .toList();
+            return acquireLocks(ingredients, true);
         }
 
         @Override
         public void readUnLock(List<String> ingredients) {
-            ingredients = getSortedIngredients(ingredients);
-            ingredients.reversed().forEach(ingredient ->
-                locks.computeIfAbsent(ingredient, e -> new ReentrantReadWriteLock()).readLock().unlock());
+            unlock(ingredients, false);
         }
 
         @Override
         public void writeUnLock(List<String> ingredients) {
-            ingredients = getSortedIngredients(ingredients);
-            ingredients.reversed().forEach(ingredient ->
-                locks.computeIfAbsent(ingredient, e -> new ReentrantReadWriteLock()).writeLock().unlock());
+            unlock(ingredients, true);
+        }
+
+        private List<String> acquireLocks(List<String> ingredients, boolean write) {
+            List<String> sortedIngredients = getSortedIngredients(ingredients);
+
+            List<ReentrantReadWriteLock> acquiredLocks = new ArrayList<>(sortedIngredients.size());
+            try {
+                for (String ingredient : sortedIngredients) {
+                    ReentrantReadWriteLock lock = locks.computeIfAbsent(ingredient, _ -> new ReentrantReadWriteLock());
+                    if (write)
+                        lock.writeLock().lock();
+                    else
+                        lock.readLock().lock();
+
+                    acquiredLocks.add(lock);
+                }
+
+                return List.copyOf(sortedIngredients);
+
+            } catch (RuntimeException | Error failure) {
+                rollback(acquiredLocks, write, failure);
+                throw failure;
+            }
+        }
+
+        private void rollback(List<ReentrantReadWriteLock> acquiredLocks, boolean write, Throwable originalFailure) {
+            for (int i = acquiredLocks.size() - 1; i >= 0; --i) {
+                try {
+                    ReentrantReadWriteLock lock = acquiredLocks.get(i);
+
+                    if (write)
+                        lock.writeLock().unlock();
+                    else
+                        lock.readLock().unlock();
+
+                } catch (RuntimeException | Error rollbackFailure) {
+                    originalFailure.addSuppressed(rollbackFailure);
+                }
+            }
+        }
+
+        private void unlock(List<String> orderedIngredients, boolean write) {
+            orderedIngredients.reversed().forEach(ingredient -> {
+                ReentrantReadWriteLock lock = locks.get(ingredient);
+                if (lock == null)
+                    throw new IllegalStateException(
+                            "Missing lock for ingredient: " + ingredient);
+                if (write)
+                    lock.writeLock().unlock();
+                else
+                    lock.readLock().unlock();
+            });
         }
 
         private List<String> getSortedIngredients(List<String> ingredients) {
@@ -139,19 +200,19 @@ public class DynamicMenuSystem {
 
     public class IngredientInventory {
         private final Map<String, DynamicMenuSystem.Ingredient> ingredients = new ConcurrentHashMap<>();
-        private final IngredientLockingStrategy lockingStrategy;
+        private final DynamicMenuSystem.IngredientLockingStrategy lockingStrategy;
 
         public IngredientInventory(IngredientLockingStrategy lockingStrategy) {
             this.lockingStrategy = lockingStrategy;
         }
 
-        public void add(String transactionId, String name, long quantity) {
+        public void updateIngredientQuantityWithDelta(String transactionId, String name, long delta) {
             transactionId = Optional.ofNullable(transactionId).orElse(UUID.randomUUID().toString());
             List<String> ingredients = Collections.singletonList(name);
             List<String> acquiredLocks = lockingStrategy.writeLock(ingredients);
             try {
                 Ingredient ingredient = this.ingredients.computeIfAbsent(name, Ingredient::new);
-                ingredient.updateQuantityWithDelta(quantity);
+                ingredient.updateQuantityWithDelta(delta);
             } finally {
                 lockingStrategy.writeUnLock(acquiredLocks);
             }
@@ -164,7 +225,7 @@ public class DynamicMenuSystem {
             List<String> acquiredLocks = lockingStrategy.readLock(ingredients);
             try {
                 for (Map.Entry<String, Long> entry : ingredientsWithQuantity.entrySet()) {
-                    long requiredQuantity = entry.getValue() * quantity;
+                    long requiredQuantity = Math.multiplyExact(entry.getValue(), quantity);
                     long availableQuantity = Optional.ofNullable(this.ingredients.get(entry.getKey()))
                             .map(Ingredient::getAvailable)
                             .orElse(0l);
@@ -187,7 +248,7 @@ public class DynamicMenuSystem {
             try {
                 isAvailableOrThrowException(transactionId, ingredientsWithQuantity, quantity);
                 for (Map.Entry<String, Long> entry : ingredientsWithQuantity.entrySet()) {
-                    long requiredQuantity = entry.getValue() * quantity;
+                    long requiredQuantity = Math.multiplyExact(entry.getValue(), quantity);
                     Ingredient ingredient = this.ingredients.get(entry.getKey());
                     ingredient.updateQuantityWithDelta(-requiredQuantity);
                 }
@@ -227,30 +288,29 @@ public class DynamicMenuSystem {
         }
     }
 
-    public static class OrderRequest {
-        private final Map<String, Long> dishes;
-
-        public OrderRequest(Map<String, Long> dishes) {
-            this.dishes = new LinkedHashMap<>(dishes);
-        }
-
-        public Map<String, Long> getDishes() {
-            return new HashMap<>(dishes);
-        }
-
-        public static final class OrderRequestBuilder {
-            private final Map<String, Long> dishes = new HashMap<>();
-
-            public OrderRequestBuilder add(String dishName, long quantity) {
-                this.dishes.merge(dishName, quantity, Long::sum);
-                return this;
+    public record OrderRequest(Map<String, Long> dishes) {
+            public OrderRequest(Map<String, Long> dishes) {
+                this.dishes = new LinkedHashMap<>(dishes);
             }
 
-            public OrderRequest build() {
-                return new OrderRequest(dishes);
+            @Override
+            public Map<String, Long> dishes() {
+                return new LinkedHashMap<>(dishes);
+            }
+
+            public static final class OrderRequestBuilder {
+                private final Map<String, Long> dishes = new HashMap<>();
+
+                public OrderRequestBuilder add(String dishName, long quantity) {
+                    this.dishes.merge(dishName, quantity, Math::addExact);
+                    return this;
+                }
+
+                public OrderRequest build() {
+                    return new OrderRequest(dishes);
+                }
             }
         }
-    }
 
     public static class OrderResponse {
         private final String orderId;
@@ -258,7 +318,7 @@ public class DynamicMenuSystem {
 
         public OrderResponse(String orderId, Map<String, Long> dishes) {
             this.orderId = orderId;
-            this.dishes = dishes;
+            this.dishes = Map.copyOf(dishes);
         }
 
         public static final class OrderResponseBuilder {
@@ -271,7 +331,7 @@ public class DynamicMenuSystem {
             }
 
             public OrderResponseBuilder withDish(String dish, Long quantity) {
-                this.dishes.merge(dish, quantity, Long::sum);
+                this.dishes.merge(dish, quantity, Math::addExact);
                 return this;
             }
 
@@ -297,7 +357,9 @@ public class DynamicMenuSystem {
         }
 
         public void addIngredient(String name, long quantity) {
-            this.ingredientInventory.add(null, name, quantity);
+            if (quantity <= 0)
+                throw new IllegalArgumentException(String.format("Quntity for ingredient %s is %s, must be greater than 0.", name, quantity));
+            this.ingredientInventory.updateIngredientQuantityWithDelta(null, name, quantity);
         }
 
         public void addDish(String name, Map<String, Long> ingredients) {
@@ -329,13 +391,15 @@ public class DynamicMenuSystem {
             OrderResponseBuilder orderResponseBuilder = new OrderResponseBuilder();
             orderResponseBuilder.withOrderId(orderId);
 
-            for (Map.Entry<String, Long> entry : orderRequest.getDishes().entrySet()) {
+            for (Map.Entry<String, Long> entry : orderRequest.dishes().entrySet()) {
                 try {
-                    for (int i = 0; i < entry.getValue(); ++i) {
+                    if (entry.getValue() <= 0)
+                        throw new IllegalArgumentException(String.format("Order quantity for dish %s must be greater than equal to 0", entry.getKey()));
+                    for (long i = 0; i < entry.getValue(); ++i) {
                         executeOrder(orderId, entry.getKey(), 1l);
                         orderResponseBuilder.withDish(entry.getKey(), 1l);
                     }
-                } catch (IllegalArgumentException | IngredientNotAvailableException exception) {
+                } catch (Exception exception) {
                     System.out.println(exception.getMessage());
                 }
             }
