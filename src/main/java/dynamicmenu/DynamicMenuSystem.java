@@ -73,16 +73,14 @@ public class DynamicMenuSystem {
         private String writeLockOwner;
         private final Set<String> readLockOwners = ConcurrentHashMap.newKeySet();
         private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
-//        private Long expiryAt;
 
         public void readLock(String owner) {
             lock.readLock().lock();
             this.readLockOwners.add(owner);
-//            this.expiryAt
         }
 
         public void writeLock(String owner) {
-            lock.readLock().lock();
+            lock.writeLock().lock();
             this.writeLockOwner = owner;
         }
 
@@ -140,9 +138,8 @@ public class DynamicMenuSystem {
         @Override
         public List<String> readLock(String owner, List<String> ingredients) {
             Collections.sort(ingredients);
-            return ingredients.stream().peek(ingredient -> {
-                locks.computeIfAbsent(ingredient, e -> new IngredientLock()).readLock(owner);
-            })
+            return ingredients.stream().peek(ingredient ->
+                locks.computeIfAbsent(ingredient, e -> new IngredientLock()).readLock(owner))
             .toList();
         }
 
@@ -170,8 +167,8 @@ public class DynamicMenuSystem {
     }
 
     public class IngredientInventory {
-        private final Map<String, Ingredient> ingredients = new ConcurrentHashMap<>();
-        private final IngredientLockingStrategy lockingStrategy;
+        private final Map<String, DynamicMenuSystem.Ingredient> ingredients = new ConcurrentHashMap<>();
+        private final DynamicMenuSystem.IngredientLockingStrategy lockingStrategy;
 
         public IngredientInventory(IngredientLockingStrategy lockingStrategy) {
             this.lockingStrategy = lockingStrategy;
@@ -383,10 +380,10 @@ public class DynamicMenuSystem {
         }
     }
 
-    void main() {
+    void main() throws InterruptedException {
         Restaurant restaurant = new RestaurantFactory().generate(new IngredientSingleLockStrategy());
 
-        restaurant.addIngredient("IngA", 3);
+        restaurant.addIngredient("IngA", 4);
         restaurant.addDish("DishA", new HashMap<>() {{
             put("IngA", 1L);
         }});
@@ -398,11 +395,23 @@ public class DynamicMenuSystem {
         restaurant.addIngredient("IngB", 2);
         System.out.println(restaurant.getDynamicMenu());
 
-        OrderRequest orderRequest = new OrderRequest(new HashMap<>() {{
-            put("DishA", 2L);
+        OrderRequest orderRequestA = new OrderRequest(new HashMap<>() {{
+            put("DishA", 1L);
             put("DishB", 2L);
         }});
-        System.out.println(restaurant.createOrder(orderRequest));
+        OrderRequest orderRequestB = new OrderRequest(new HashMap<>() {{
+            put("DishB", 2L);
+            put("DishA", 2L);
+        }});
+        Thread a = new Thread(() -> System.out.println(restaurant.createOrder(orderRequestA)));
+        Thread b = new Thread(() -> System.out.println(restaurant.createOrder(orderRequestB)));
+
+        a.start();
+        b.start();
+
+        a.join();
+        b.join();
+
         System.out.println(restaurant.getDynamicMenu());
     }
 
